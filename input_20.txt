@@ -1,0 +1,19 @@
+Directory 0.11/:
+  Nitrogen atoms: 155991
+  Hydrogen atoms: 34052
+
+Directory 0.12/:
+  Nitrogen atoms: 155991
+  Hydrogen atoms: 36114
+
+Directory 0.13/:
+  Nitrogen atoms: 155991
+  Hydrogen atoms: 40274
+
+Directory 0.14/:
+  Nitrogen atoms: 155991
+  Hydrogen atoms: 38188
+
+Directory 0.15/:
+  Nitrogen atoms: 155991
+  Hydrogen atoms: 38766
