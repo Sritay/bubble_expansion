@@ -1,52 +1,34 @@
-# Jupyter Notebook Adaptation (single-cell friendly)
-# --------------------------------------------------
-# Purpose:
-# - Read NIST property tables for NH3 and H2 (tab-delimited)
-# - Parse an input file listing per-directory atom counts
-# - Convert counts to NH3 and H2 molecule counts (1 N -> 1 NH3, 2 H -> 1 H2)
-# - Compute volumes using species-specific pressures:
-#       NH3 at system_pressure
-#       H2  at max(system_pressure - ammonia_vapour_pressure, tiny_positive)
-#
-# Units:
-# - Pressure inputs/columns in MPa
-# - Temperature inputs/columns in K
-# - Specific volume column is "Volume (m3/kg)"
-# - Outputs in m^3; cube side reported in nm
-
 import os
 import pandas as pd
 import numpy as np
 
 # ------------------------- Constants -------------------------
-AVOGADRO = 6.02214076e23  # molecules per mol
+AVOGADRO = 6.02214076e23
+kB = 1.380649e-23  # J/K
+R_GAS = 8.314462618 # J/(mol K)
 
-# Molecular weights in g/mol
-MOLECULAR_WEIGHTS = {
-    'NH3': 17.031,   # g/mol
-    'H2':  2.01588,  # g/mol
-}
+# Ammonia Properties at 293.15 K
+MOLAR_MASS_NH3 = 17.031e-3  # kg/mol
+MOLAR_MASS_H2  = 2.016e-3   # kg/mol
+
+# Saturation Pressure of Bulk Ammonia at 293.15 K (0.8575 MPa)
+P_SAT_BULK_PA = 0.8575e6 
+
+# Surface Tension of Ammonia at 293.15 K (~0.021 N/m)
+SIGMA_NH3 = 0.021 
 
 # ------------------------- I/O Helpers -------------------------
 def read_nist_data(file_path: str) -> pd.DataFrame:
-    """Read tab-delimited NIST data file into a DataFrame."""
     if not os.path.exists(file_path):
         raise FileNotFoundError(f"NIST data file not found: {file_path}")
-    df = pd.read_csv(file_path, sep='\t')
-    return df
-
+    return pd.read_csv(file_path, sep='\t')
 
 def parse_input(file_path: str):
     """
-    Parse input file with blocks like:
-      Directory 0.11/:
-        Nitrogen atoms: 155991
-        Hydrogen atoms: 34052
-
-    Returns a list of tuples: (dir_name, nh3_molecules, h2_molecules)
-    Conversion rules:
-      - 1 N atom -> 1 NH3 molecule (stoichiometric assumption)
-      - 2 H atoms -> 1 H2 molecule
+    Parses input_20.txt for atom counts.
+    Assumes: 
+      - 'Nitrogen atoms' count -> Total Ammonia molecules
+      - 'Hydrogen atoms' count -> Total Hydrogen molecules (H2)
     """
     if not os.path.exists(file_path):
         raise FileNotFoundError(f"Input file not found: {file_path}")
@@ -65,128 +47,121 @@ def parse_input(file_path: str):
                 n_atoms = int(line.split(':', 1)[1])
             elif line.startswith('Hydrogen atoms'):
                 h_atoms = int(line.split(':', 1)[1])
-                # convert: 1 N → 1 NH3, 2 H → 1 H2
-                nh3 = n_atoms
-                h2  = h_atoms / 2.0
-                cases.append((current_dir, nh3, h2))
+                cases.append((current_dir, n_atoms, h_atoms / 2.0))
     return cases
 
-# ------------------------- Thermo Helpers -------------------------
-def get_volume_per_mass(df: pd.DataFrame, temperature: float, pressure: float) -> float:
+# ------------------------- Physics Engine -------------------------
+def get_liquid_nh3_density(df: pd.DataFrame, T_K: float, P_MPa: float) -> float:
     """
-    Interpolate/extrapolate specific volume (m³/kg) at given T (K) and P (MPa)
-    using rows at matching temperature and varying pressure.
+    Look up liquid ammonia density (kg/m3). 
+    Uses linear interpolation from the NIST table provided.
     """
-    for col in ('Temperature (K)', 'Pressure (MPa)', 'Volume (m3/kg)'):
-        if col not in df.columns:
-            raise KeyError(f"Missing column '{col}' in NIST data")
-
-    df_t = df[df['Temperature (K)'] == temperature].sort_values('Pressure (MPa)')
+    df_t = df[df['Temperature (K)'] == T_K]
     if df_t.empty:
-        raise ValueError(f"No data for temperature {temperature} K")
+        # Fallback to standard value if table lookup fails for T
+        return 610.5 
+    
+    # Interpolate density vs Pressure
+    return np.interp(P_MPa, df_t['Pressure (MPa)'], df_t['Density (kg/m3)'])
 
-    pressures = df_t['Pressure (MPa)'].to_numpy()
-    volumes   = df_t['Volume (m3/kg)'].to_numpy()
-
-    if pressure < pressures[0]:
-        # Linear extrapolation below range
-        slope = (volumes[1] - volumes[0]) / (pressures[1] - pressures[0])
-        return float(volumes[0] + slope * (pressure - pressures[0]))
-    elif pressure > pressures[-1]:
-        # Linear extrapolation above range
-        slope = (volumes[-1] - volumes[-2]) / (pressures[-1] - pressures[-2])
-        return float(volumes[-1] + slope * (pressure - pressures[-1]))
-    else:
-        # Interpolation within range
-        return float(np.interp(pressure, pressures, volumes))
-
-
-def calculate_species_volume(n_molecules: float,
-                             species: str,
-                             df_nist: pd.DataFrame,
-                             temperature: float,
-                             pressure_for_species: float) -> float:
+def solve_system(nh3_total, h2_total, nh3_df, T_sys, P_sys_Pa):
     """
-    Compute bulk volume (m³) for n_molecules of given species at temperature (K)
-    and species-specific pressure (MPa).
+    Iteratively solves for the equilibrium state of the droplet + gas.
+    
+    Logic:
+    1. Guess droplet radius (r).
+    2. Calc Kelvin Pressure P_sat(r).
+    3. Calc H2 Partial Pressure P_H2 = P_sys - P_sat(r).
+    4. Calc Gas Volume required to hold H2 at P_H2 (Ideal Gas Law).
+    5. Calc NH3 vapor count required to fill Gas Volume at P_sat(r).
+    6. Remaining NH3 is liquid -> Calc new Liquid Volume -> New r.
+    7. Repeat until r converges.
     """
-    if species not in MOLECULAR_WEIGHTS:
-        raise KeyError(f"Unknown species '{species}' in MOLECULAR_WEIGHTS")
-
-    mw_kg_per_mol = MOLECULAR_WEIGHTS[species] / 1000.0  # kg/mol
-    moles = n_molecules / AVOGADRO
-    mass_kg = moles * mw_kg_per_mol
-    spec_vol = get_volume_per_mass(df_nist, temperature, pressure_for_species)  # m^3/kg
-    return mass_kg * spec_vol  # m^3
-
-
-def compute_volumes(nh3_df: pd.DataFrame,
-                    h2_df: pd.DataFrame,
-                    cases,
-                    system_pressure: float,
-                    temperature: float,
-                    ammonia_vapour_pressure: float):
-    """
-    Calculate volumes per case with species-specific pressures:
-      - NH3 at system_pressure (MPa)
-      - H2  at max(system_pressure - ammonia_vapour_pressure, MIN_P) (MPa)
-    """
-    MIN_P = 1e-6  # MPa, to avoid zero/negative pressure
-    h2_pressure = max(system_pressure - ammonia_vapour_pressure, MIN_P)
-
+    
+    # 1. Get Liquid Density (assume liquid is at P_sys approx)
+    rho_liq = get_liquid_nh3_density(nh3_df, T_sys, P_sys_Pa/1e6)
+    vol_per_molecule_liq = MOLAR_MASS_NH3 / (rho_liq * AVOGADRO)
+    
+    # Initial Guess: 90% of ammonia is liquid
+    n_liq = nh3_total * 0.9
+    
+    # Iteration Parameters
+    max_iter = 50
+    tolerance = 1e-4 # relative tolerance
+    
     results = {}
-    for d, nh3, h2 in cases:
-        vol_nh3 = calculate_species_volume(nh3, 'NH3', nh3_df, temperature, system_pressure)
-        vol_h2  = calculate_species_volume(h2,  'H2',  h2_df,  temperature, h2_pressure)
-        total   = vol_nh3 + vol_h2
-        side_nm = (total ** (1/3.0)) * 1e9  # cube edge length from volume (m^3) → nm
+    
+    for i in range(max_iter):
+        # A. Calculate Droplet Geometry
+        if n_liq <= 0:
+            return {"status": "Evaporated", "V_total": np.inf}
+            
+        V_liq = n_liq * vol_per_molecule_liq
+        r = (3 * V_liq / (4 * np.pi))**(1/3)
+        
+        # B. Kelvin Equation (Modified Vapor Pressure)
+        # Vm = M / rho
+        Vm = MOLAR_MASS_NH3 / rho_liq
+        kelvin_term = (2 * SIGMA_NH3 * Vm) / (R_GAS * T_sys * r)
+        P_sat_r = P_SAT_BULK_PA * np.exp(kelvin_term)
+        
+        # C. Stability Check
+        if P_sat_r >= P_sys_Pa:
+            return {"status": "Unstable (Boiling)", "r_nm": r*1e9, "P_sat": P_sat_r}
+            
+        # D. Gas Phase Physics
+        P_H2 = P_sys_Pa - P_sat_r
+        
+        # Calculate Gas Volume using Ideal Gas Law
+        # (Ideal Gas is safer than extrapolating NIST tables to ~0.1 MPa)
+        V_gas = (h2_total * kB * T_sys) / P_H2
+        
+        # E. Ammonia Partitioning
+        # How many NH3 molecules are needed to saturate this V_gas at P_sat_r?
+        n_gas_nh3 = (P_sat_r * V_gas) / (kB * T_sys)
+        
+        # F. Update Liquid Count
+        n_liq_new = nh3_total - n_gas_nh3
+        
+        # Check Convergence
+        if abs(n_liq_new - n_liq) < (tolerance * nh3_total):
+            # Converged
+            V_total = V_liq + V_gas
+            side_nm = (V_total**(1/3)) * 1e9
+            return {
+                "status": "Stable",
+                "r_nm": r * 1e9,
+                "Cube side (nm)": side_nm,
+                "V_total (m3)": V_total,
+                "V_liq (m3)": V_liq,
+                "V_gas (m3)": V_gas,
+                "P_H2 (MPa)": P_H2 / 1e6,
+                "P_NH3 (MPa)": P_sat_r / 1e6,
+                "NH3_liq_frac": n_liq_new / nh3_total
+            }
+        
+        # Relax / Update
+        n_liq = 0.5 * n_liq + 0.5 * n_liq_new # Damping to prevent oscillation
 
-        results[d] = {
-            'NH3 count': nh3,
-            'H2 count' : h2,
-            'Vol NH3 (m³)': vol_nh3,
-            'Vol H2  (m³)': vol_h2,
-            'Total (m³)'  : total,
-            'Cube side (nm)': side_nm
-        }
-    return results
+    return {"status": "Did not converge"}
 
-# ------------------------- Parameters -------------------------
-# Set your file paths & conditions here
-nh3_nist_file = 'ammonia_nist.txt'        # tab-delimited NIST data for NH3
-h2_nist_file  = 'hydrogen_nist_2.txt'     # tab-delimited NIST data for H2
-input_file    = 'input_20.txt'            # text input as shown in your example
-
-system_pressure = 1.0      # MPa
-temperature     = 293.15   # K
-
-# IMPORTANT: Provide ammonia vapour pressure at the SAME temperature (MPa)
-# Replace this with your value/source. (No Antoine fit included here.)
-ammonia_vapour_pressure = 0.86  # MPa  <-- EXAMPLE placeholder; set appropriately
-
-# ------------------------- Execution -------------------------
+# ------------------------- Main Execution -------------------------
 if __name__ == '__main__':
-    nh3_df = read_nist_data(nh3_nist_file)
-    h2_df  = read_nist_data(h2_nist_file)
+    # Load Data
+    try:
+        nh3_df = read_nist_data('ammonia_nist.txt')
+        cases  = parse_input('input_20.txt')
+    except FileNotFoundError as e:
+        print(e)
+        exit()
 
-    cases = parse_input(input_file)
-    results = compute_volumes(
-        nh3_df, h2_df, cases,
-        system_pressure=system_pressure,
-        temperature=temperature,
-        ammonia_vapour_pressure=ammonia_vapour_pressure
-    )
+    print(f"{'Case':<15} {'Status':<15} {'Cube Side':<15} {'Droplet r':<15} {'P_H2 (MPa)':<15}")
+    print("-" * 80)
 
-    # Pretty print
-    for d, res in results.items():
-        print(f"\n{d}:")
-        for k, v in res.items():
-            if isinstance(v, (int, float)):
-                unit = 'nm' if 'side' in k else 'm³' if ('Vol' in k or 'Total' in k) else ''
-                # Molecule counts can be large; avoid scientific format for counts
-                if 'count' in k:
-                    print(f"  {k:<15}: {int(v)}")
-                else:
-                    print(f"  {k:<15}: {v:.6e} {unit}")
-            else:
-                print(f"  {k:<15}: {v}")
+    for case_name, nh3_count, h2_count in cases:
+        res = solve_system(nh3_count, h2_count, nh3_df, T_sys=293.15, P_sys_Pa=1.0e6)
+        
+        if res['status'] == 'Stable':
+            print(f"{case_name:<15} {res['status']:<15} {res['Cube side (nm)']:<15.4f} {res['r_nm']:<15.4f} {res['P_H2 (MPa)']:<15.4f}")
+        else:
+            print(f"{case_name:<15} {res['status']:<15} {'--':<15} {'--':<15} {'--':<15}")
